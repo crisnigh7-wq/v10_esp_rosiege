@@ -1,5 +1,5 @@
 --[[
-    v11_custom_gradient_colors_esp.luau
+    v12_custom_gradient_colors_esp.luau
     Universal player ESP — drop into any Roblox script.
 
     USAGE
@@ -76,6 +76,7 @@ end
 local esp = {
     enabled  = true,
     maxDist  = 0,       -- 0 = unlimited
+    persistSeconds = 0.35, -- v12: keep drawing a target this long after its body is culled (fog/LOS smoothing)
 
     -- ============================================================
     -- QUICK TOGGLES — flip true / false (one place for testing)
@@ -440,14 +441,31 @@ bindConn(run.RenderStepped:Connect(function()
         local humanoid = model and model:FindFirstChildOfClass("Humanoid")
         local hrp      = model and model:FindFirstChild("HumanoidRootPart")
 
+        -- v12 persistence: cache last-seen state, keep drawing for persistSeconds
+        -- after the body is culled (fog/LOS). Stale frames draw from the cached
+        -- position with no live model (chams / view-angle fall back off).
+        local now     = os.clock()
+        local persist = esp.persistSeconds or 0
+        local live    = (model and humanoid and humanoid.Health > 0 and hrp) and true or false
+        if live and esp.isEnemy(player) then
+            e._srcPos   = hrp.Position
+            e._ratio    = mathclamp(humanoid.Health / humanoid.MaxHealth, 0, 1)
+            local hd    = model:FindFirstChild("Head")
+            e._headCF   = hd and hd.CFrame or nil
+            e._lastSeen = now
+            e._model    = model
+        elseif not (e._lastSeen and (now - e._lastSeen) <= persist and e._srcPos) then
+            hideEntry(e)
+            continue
+        else
+            e._model = nil   -- stale: no live instance this frame
+        end
+
+        local srcPos = e._srcPos
         local renderable = false
         local dist = 0
-        if esp.enabled
-        and model and humanoid and humanoid.Health > 0
-        and hrp and localPos
-        and esp.isEnemy(player)
-        then
-            dist = (hrp.Position - localPos).Magnitude
+        if esp.enabled and srcPos and localPos and esp.isEnemy(player) then
+            dist = (srcPos - localPos).Magnitude
             renderable = esp.maxDist <= 0 or dist <= esp.maxDist
         end
 
@@ -466,8 +484,7 @@ bindConn(run.RenderStepped:Connect(function()
             e.infoText.Size   = fs
         end
 
-        local head   = model:FindFirstChild("Head")
-        local center, onScreen = camera:WorldToViewportPoint(hrp.Position)
+        local center, onScreen = camera:WorldToViewportPoint(srcPos)
         if not onScreen or center.Z < 0 then
             hideEntry(e)
             continue
@@ -481,10 +498,10 @@ bindConn(run.RenderStepped:Connect(function()
         local botY  = boxY + boxH + 1
 
         -- ---- chams ----
-        if sTog.chams then
-            e.cham.Adornee = model
+        if sTog.chams and e._model then
+            e.cham.Adornee = e._model
             if sChams.visCheck then
-                local vis = getVisible(player, camera, model)
+                local vis = getVisible(player, camera, e._model)
                 e.cham.FillColor    = vis and COLOR_VIS_FILL  or COLOR_INVIS_FILL
                 e.cham.OutlineColor = vis and COLOR_VIS_OUT   or COLOR_INVIS_OUT
             else
@@ -537,7 +554,7 @@ bindConn(run.RenderStepped:Connect(function()
         end
 
         -- ---- health bar: smooth gradient mapped to the bar (green end empties first) ----
-        local _ratio     = mathclamp(humanoid.Health / humanoid.MaxHealth, 0, 1)
+        local _ratio     = e._ratio or 0
         local _gradColor = lerpGradColor(_ratio, sHealth.colorLow, sHealth.colorHigh)
         local hg = e.healthGrad
 
@@ -642,10 +659,11 @@ bindConn(run.RenderStepped:Connect(function()
         local toolName = nil
         if sTog.weapon then
             if e._toolName == nil or _frame - e._toolAt >= 15 then
+                local wm = e._model or model
                 if esp.getWeapon then
-                    e._toolName = esp.getWeapon(player, model) or "Fists"
+                    e._toolName = esp.getWeapon(player, wm) or "Fists"
                 else
-                    local tool = model:FindFirstChildOfClass("Tool")
+                    local tool = wm and wm:FindFirstChildOfClass("Tool")
                     e._toolName = tool and tool.Name or "Fists"
                 end
                 e._toolAt   = _frame
@@ -672,8 +690,8 @@ bindConn(run.RenderStepped:Connect(function()
         end
 
         -- ---- view angle ----
-        if sTog.viewAngle and head then
-            local hcf      = head.CFrame
+        if sTog.viewAngle and e._headCF then
+            local hcf      = e._headCF
             local lookWorld= hcf.Position + hcf.LookVector * sViewAngle.length
             local lookPt   = camera:WorldToViewportPoint(lookWorld)
             e.viewAngle.From    = vec2(center.X, center.Y)
